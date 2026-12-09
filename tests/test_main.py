@@ -1,3 +1,4 @@
+import contextlib
 import logging
 import os
 import sys
@@ -83,10 +84,6 @@ class ExtractDomainsTest(unittest.TestCase):
         self.check('Title: My Blocklist', [])
         self.check('0.0.0.0 0.0.0.0', [])
 
-    def test_clean_up_line_compat(self):
-        self.assertIsNone(main.clean_up_line('# x'))
-        self.assertEqual(main.clean_up_line('0.0.0.0 a.com b.com'), 'a.com b.com')
-
 
 class FilesTest(unittest.TestCase):
     def setUp(self):
@@ -99,19 +96,17 @@ class FilesTest(unittest.TestCase):
             f.write(data)
         return p
 
-    def test_merge_files_without_trailing_newline(self):
+    def test_files_without_trailing_newline(self):
         a = self.write('a.txt', b'one.com\nlast.com')
-        b = self.write('b.txt', b'first.org\n# c\ntwo.org')
-        self.assertEqual(main.merge_domains([], [a, b]),
-                         ['first.org', 'last.com', 'one.com', 'two.org'])
-
-    def test_merge_dedupes_and_includes_local(self):
-        a = self.write('a.txt', b'a.com\nA.COM\nb.com\n')
-        self.assertEqual(main.merge_domains(['b.com', 'c.com'], [a]), ['a.com', 'b.com', 'c.com'])
+        self.assertEqual(main.load_domains_file(a), ['one.com', 'last.com'])
 
     def test_bad_bytes_do_not_crash(self):
         a = self.write('a.txt', b'ok.com\n\xff\xfe bad\nalso-ok.com\n')
-        self.assertEqual(main.merge_domains([], [a]), ['also-ok.com', 'ok.com'])
+        self.assertEqual(main.load_domains_file(a), ['ok.com', 'also-ok.com'])
+
+    def test_native_blocklist_ids(self):
+        p = self.write('n.txt', b'# intro\n\nOISD\n# hagezi-pro\nnextdns-recommended  # comment\n')
+        self.assertEqual(main.load_native_blocklist_ids(p), ['oisd', 'nextdns-recommended'])
 
     def test_missing_file_is_empty(self):
         self.assertEqual(main.load_domains_file(os.path.join(self.tmp.name, 'nope.txt')), [])
@@ -165,10 +160,55 @@ class DownloadTest(unittest.TestCase):
 
             self.assertFalse(os.path.exists(stale))
             self.assertEqual(len(files), 1)
-            self.assertEqual(main.merge_domains([], files), ['new.com'])
+            self.assertEqual(main.load_domains_file(files[0]), ['new.com'])
 
 
-class SubmitTest(unittest.TestCase):
+class CompactTest(unittest.TestCase):
+    def test_parent_covers_subdomains(self):
+        self.assertEqual(main.compact_domains(['a.example.com', 'example.com', 'b.example.com', 'other.org']),
+                         ['example.com', 'other.org'])
+
+    def test_keeps_unrelated_lookalikes(self):
+        self.assertEqual(main.compact_domains(['badexample.com', 'example.com']),
+                         ['badexample.com', 'example.com'])
+
+    def test_parent_takes_best_priority_of_what_it_covers(self):
+        # "first.org" comes first; "x.late.com" is second and is covered by "late.com", listed last
+        self.assertEqual(main.compact_domains(['first.org', 'x.late.com', 'mid.net', 'late.com']),
+                         ['first.org', 'late.com', 'mid.net'])
+
+    def test_dedupes(self):
+        self.assertEqual(main.compact_domains(['a.com', 'a.com']), ['a.com'])
+
+
+class BuildEntriesTest(unittest.TestCase):
+    def test_limit_keeps_highest_priority(self):
+        entries, dropped = main.build_entries(['a.com', 'b.com', 'c.com'], limit=2)
+        self.assertEqual([e['id'] for e in entries], ['a.com', 'b.com'])
+        self.assertEqual(dropped, 1)
+
+    def test_existing_entries_are_kept_and_count_towards_limit(self):
+        existing = [{'id': 'manual.com', 'active': True}, {'id': 'paused.com', 'active': False}]
+        entries, dropped = main.build_entries(['new.com', 'more.com', 'paused.com'], existing, limit=3)
+        self.assertEqual(entries, [{'id': 'manual.com', 'active': True},
+                                   {'id': 'paused.com', 'active': False},
+                                   {'id': 'new.com', 'active': True}])
+        self.assertEqual(dropped, 1)
+
+    def test_skips_domains_covered_by_active_existing_entry(self):
+        entries, _ = main.build_entries(['ads.manual.com'], [{'id': 'manual.com', 'active': True}])
+        self.assertEqual([e['id'] for e in entries], ['manual.com'])
+
+    def test_body_size_limit(self):
+        domains = [f'{"a" * 60}{i}.example.com' for i in range(5000)]
+        with mock.patch.object(main, 'MAX_BODY_BYTES', 10_000):
+            entries, dropped = main.build_entries(domains)
+            self.assertLessEqual(main.body_size(entries), 10_000)
+        self.assertEqual(len(entries) + dropped, 5000)
+        self.assertGreater(dropped, 0)
+
+
+class ApiRequestTest(unittest.TestCase):
     def setUp(self):
         p = mock.patch.object(main.time, 'sleep')
         self.sleep = p.start()
@@ -176,106 +216,172 @@ class SubmitTest(unittest.TestCase):
 
     def session(self, *responses):
         s = mock.Mock()
-        s.post.side_effect = list(responses)
+        s.request.side_effect = list(responses)
         return s
 
     def test_success(self):
-        s = self.session(fake_response(200))
-        self.assertTrue(main.submit_domain('a.com', 'u', {}, s))
-        self.assertEqual(s.post.call_args.kwargs['json'], {'id': 'a.com', 'active': True})
-        self.assertEqual(s.post.call_args.kwargs['timeout'], main.SUBMIT_TIMEOUT)
+        s = self.session(fake_response(204, text=''))
+        self.assertIsNotNone(main.api_request(s, 'PUT', 'u', [{'id': 'a.com'}]))
+        self.assertEqual(s.request.call_args.kwargs['json'], [{'id': 'a.com'}])
+        self.assertEqual(s.request.call_args.kwargs['timeout'], main.SUBMIT_TIMEOUT)
+
+    def test_errors_in_a_200_response_are_failures(self):
+        s = self.session(fake_response(200, text='{"errors":[{"code":"duplicate"}]}'))
+        self.assertIsNone(main.api_request(s, 'POST', 'u', {'id': 'a.com'}))
+
+    def test_list_limit_error_not_retried(self):
+        body = '{"errors":[{"code":"listLimitExceeded","list":"denylist","limit":5000}]}'
+        s = self.session(fake_response(400, text=body))
+        with self.assertLogs(level='ERROR') as logs:
+            logging.disable(logging.NOTSET)
+            try:
+                self.assertIsNone(main.api_request(s, 'PUT', 'u', []))
+            finally:
+                logging.disable(logging.CRITICAL)
+        self.assertIn('listLimitExceeded', logs.output[0])
+        self.assertEqual(s.request.call_count, 1)
 
     def test_retries_429_with_retry_after(self):
-        s = self.session(fake_response(429, headers={'Retry-After': '7'}), fake_response(200))
-        self.assertTrue(main.submit_domain('a.com', 'u', {}, s))
+        s = self.session(fake_response(429, headers={'Retry-After': '7'}), fake_response(204, text=''))
+        self.assertIsNotNone(main.api_request(s, 'PUT', 'u', []))
         self.sleep.assert_called_once_with(7)
 
     def test_retries_network_errors_and_5xx(self):
-        s = self.session(requests.Timeout(), fake_response(503), fake_response(200))
-        self.assertTrue(main.submit_domain('a.com', 'u', {}, s))
-        self.assertEqual(s.post.call_count, 3)
+        s = self.session(requests.Timeout(), fake_response(503), fake_response(200, text='{"data":[]}'))
+        self.assertIsNotNone(main.api_request(s, 'GET', 'u'))
+        self.assertEqual(s.request.call_count, 3)
 
     def test_gives_up(self):
         s = self.session(*[fake_response(429)] * (main.MAX_RETRIES + 1))
-        self.assertFalse(main.submit_domain('a.com', 'u', {}, s))
-        self.assertEqual(s.post.call_count, main.MAX_RETRIES + 1)
+        self.assertIsNone(main.api_request(s, 'GET', 'u'))
+        self.assertEqual(s.request.call_count, main.MAX_RETRIES + 1)
 
-    def test_client_error_not_retried(self):
-        s = self.session(fake_response(400, text='{"errors":[]}'))
-        self.assertFalse(main.submit_domain('a.com', 'u', {}, s))
-        self.assertEqual(s.post.call_count, 1)
 
-    def test_concurrent_reports_failures_including_exceptions(self):
-        def fake_submit(domain, url, headers):
-            if domain == 'boom.com':
-                raise ValueError('unexpected')
-            return domain != 'bad.com'
+class FakeApi:
+    """Answers NextDNS requests from an in-memory profile."""
 
-        with mock.patch.object(main, 'submit_domain', side_effect=fake_submit):
-            ok, failed = main.submit_domains_concurrently(['a.com', 'bad.com', 'boom.com', 'b.com'], 'u')
-        self.assertEqual(ok, 2)
-        self.assertEqual(sorted(failed), ['bad.com', 'boom.com'])
+    def __init__(self, lists=None, blocklists=None):
+        self.lists = {'allowlist': [], 'denylist': [], 'privacy/blocklists': list(blocklists or [])}
+        self.lists.update(lists or {})
+        self.calls = []
+
+    def request(self, method, url, json=None, timeout=None):
+        self.calls.append((method, url, json))
+        name = url.split('/profiles/prof1/', 1)[1]
+        if method == 'GET':
+            return fake_response(200, text=main.json.dumps({'data': self.lists[name]}))
+        if method == 'PUT':
+            self.lists[name] = json
+            return fake_response(204, text='')
+        if method == 'POST':
+            self.lists[name].append(json)
+            return fake_response(204, text='')
+        raise AssertionError(method)
+
+    def writes(self):
+        return [c for c in self.calls if c[0] != 'GET']
+
+
+class SyncTest(unittest.TestCase):
+    def setUp(self):
+        p = mock.patch.object(main, 'PROFILE_ID', 'prof1')
+        p.start()
+        self.addCleanup(p.stop)
+
+    def test_one_put_keeps_existing_entries(self):
+        api = FakeApi({'denylist': [{'id': 'manual.com', 'active': False}]})
+        self.assertTrue(main.sync_list(api, 'denylist', ['a.com', 'b.com']))
+        self.assertEqual(len(api.writes()), 1)
+        self.assertEqual([e['id'] for e in api.lists['denylist']], ['manual.com', 'a.com', 'b.com'])
+
+    def test_replace_removes_entries_not_in_sources(self):
+        api = FakeApi({'denylist': [{'id': 'old.com', 'active': True}]})
+        self.assertTrue(main.sync_list(api, 'denylist', ['a.com'], replace=True))
+        self.assertEqual(api.lists['denylist'], [{'id': 'a.com', 'active': True}])
+
+    def test_no_write_when_up_to_date(self):
+        api = FakeApi({'denylist': [{'id': 'a.com', 'active': True}]})
+        self.assertTrue(main.sync_list(api, 'denylist', ['a.com']))
+        self.assertEqual(api.writes(), [])
+
+    def test_native_blocklists_only_added(self):
+        api = FakeApi(blocklists=[{'id': 'oisd'}])
+        self.assertTrue(main.sync_native_blocklists(api, ['oisd', 'nextdns-recommended']))
+        self.assertEqual(api.writes(), [('POST', 'https://api.nextdns.io/profiles/prof1/privacy/blocklists',
+                                         {'id': 'nextdns-recommended'})])
 
 
 class MainTest(unittest.TestCase):
-    def test_dry_run_uses_local_files_and_never_posts(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            write_text(os.path.join(tmp, '00allowdomains.txt'), '# c\nwww.Example.com\n')
-            write_text(os.path.join(tmp, '00blockdomains.txt'), '0.0.0.0 bad.com\n')
-            write_text(os.path.join(tmp, '01allowlists.txt'), '')
-            write_text(os.path.join(tmp, '01blocklists.txt'), 'https://x/list.txt\n')
-
-            with mock.patch.object(main, 'BASE_DIR', tmp), \
-                    mock.patch.object(main.lib_logger, 'setup_logger'), \
-                    mock.patch.object(main.requests, 'get', return_value=fake_response(text='ads.net\n')), \
-                    mock.patch.object(main.requests, 'post') as post:
-                self.assertEqual(main.main(['--dry-run']), 0)
-                post.assert_not_called()
-
-            allowed = read_words(os.path.join(tmp, 'merged_allowed_domains.txt'))
-            blocked = read_words(os.path.join(tmp, 'merged_blocked_domains.txt'))
-            self.assertEqual(allowed, ['www.example.com'])
-            self.assertEqual(blocked, ['ads.net', 'bad.com'])
-
-    def _run_live(self, post_side_effect):
+    def make_dir(self, block_lists=''):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
-        write_text(os.path.join(tmp.name, '00allowdomains.txt'), 'ok.example.com\n')
-        write_text(os.path.join(tmp.name, '00blockdomains.txt'), 'bad.example.com\n')
-        with mock.patch.object(main, 'BASE_DIR', tmp.name), \
-                mock.patch.object(main, 'API_KEY', 'key123'), \
-                mock.patch.object(main, 'PROFILE_ID', 'prof1'), \
-                mock.patch.object(main.lib_logger, 'setup_logger'), \
-                mock.patch.object(main.requests, 'post', side_effect=post_side_effect) as post:
-            code = main.main([])
-        return code, post
+        write_text(os.path.join(tmp.name, '00allowdomains.txt'), '# c\nwww.Example.com\n')
+        write_text(os.path.join(tmp.name, '00blockdomains.txt'), '0.0.0.0 bad.com\nads.bad.com\n')
+        write_text(os.path.join(tmp.name, '01allowlists.txt'), '')
+        write_text(os.path.join(tmp.name, '01blocklists.txt'), block_lists)
+        write_text(os.path.join(tmp.name, '02nativeblocklists.txt'), 'nextdns-recommended\n')
+        return tmp.name
 
-    def test_live_run_posts_to_both_lists(self):
-        code, post = self._run_live(lambda *a, **k: fake_response(200))
-        self.assertEqual(code, 0)
-        calls = sorted((c.args[0], c.kwargs['json']['id']) for c in post.call_args_list)
-        self.assertEqual(calls, [
-            ('https://api.nextdns.io/profiles/prof1/allowlist', 'ok.example.com'),
-            ('https://api.nextdns.io/profiles/prof1/denylist', 'bad.example.com'),
-        ])
-        for c in post.call_args_list:
-            self.assertEqual(c.kwargs['headers']['X-Api-Key'], 'key123')
+    def patches(self, tmp, **extra):
+        stack = contextlib.ExitStack()
+        self.addCleanup(stack.close)
+        stack.enter_context(mock.patch.object(main, 'BASE_DIR', tmp))
+        stack.enter_context(mock.patch.object(main.lib_logger, 'setup_logger'))
+        for name, value in extra.items():
+            stack.enter_context(mock.patch.object(main, name, value))
+        return stack
 
-    def test_live_run_exits_1_when_a_domain_fails(self):
-        def post(url, **kwargs):
-            return fake_response(400 if 'denylist' in url else 200)
-        code, _ = self._run_live(post)
-        self.assertEqual(code, 1)
+    def test_dry_run_uses_local_files_and_never_calls_api(self):
+        tmp = self.make_dir('https://x/list.txt\n')
+        self.patches(tmp)
+        with mock.patch.object(main.requests, 'get', return_value=fake_response(text='ads.net\n')), \
+                mock.patch.object(main, 'api_session') as session:
+            self.assertEqual(main.main(['--dry-run']), 0)
+            session.assert_not_called()
+
+        self.assertEqual(read_words(os.path.join(tmp, 'merged_allowed_domains.txt')), ['www.example.com'])
+        self.assertEqual(read_words(os.path.join(tmp, 'merged_blocked_domains.txt')), ['bad.com', 'ads.net'])
+
+    def test_live_run_sends_one_put_per_list(self):
+        tmp = self.make_dir()
+        self.patches(tmp, API_KEY='key123', PROFILE_ID='prof1')
+        api = FakeApi()
+        with mock.patch.object(main, 'api_session', return_value=api):
+            self.assertEqual(main.main([]), 0)
+        self.assertEqual(api.lists['allowlist'], [{'id': 'www.example.com', 'active': True}])
+        self.assertEqual(api.lists['denylist'], [{'id': 'bad.com', 'active': True}])
+        self.assertEqual(api.lists['privacy/blocklists'], [{'id': 'nextdns-recommended'}])
+        self.assertEqual(len(api.writes()), 3)
+
+    def test_live_run_exits_1_when_a_write_fails(self):
+        tmp = self.make_dir()
+        self.patches(tmp, API_KEY='key123', PROFILE_ID='prof1')
+        api = FakeApi()
+        real = api.request
+
+        def request(method, url, **kwargs):
+            if method == 'PUT' and url.endswith('denylist'):
+                return fake_response(400, text='{"errors":[{"code":"listLimitExceeded"}]}')
+            return real(method, url, **kwargs)
+
+        api.request = request
+        with mock.patch.object(main, 'api_session', return_value=api):
+            self.assertEqual(main.main([]), 1)
+
+    def test_api_session_sends_key(self):
+        with mock.patch.object(main, 'API_KEY', 'key123'):
+            self.assertEqual(main.api_session().headers['X-Api-Key'], 'key123')
 
     def test_parse_args(self):
-        args = main.parse_args(['--dry-run', '--debug'])
-        self.assertTrue(args.dry_run and args.debug)
+        args = main.parse_args(['--dry-run', '--debug', '--replace'])
+        self.assertTrue(args.dry_run and args.debug and args.replace)
         self.assertFalse(main.parse_args([]).dry_run)
 
     def test_missing_credentials_fails(self):
         with mock.patch.object(main, 'API_KEY', ''), \
                 mock.patch.object(main.lib_logger, 'setup_logger'):
             self.assertEqual(main.main([]), 1)
+            self.assertEqual(main.main(['--list-native-blocklists']), 1)
 
 
 if __name__ == '__main__':
