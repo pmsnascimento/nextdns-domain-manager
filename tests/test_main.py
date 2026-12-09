@@ -64,6 +64,25 @@ class ExtractDomainsTest(unittest.TestCase):
         self.check('-bad-.com', [])
         self.check('@@||allowed.example.com^', [])
 
+    def test_wildcards_trailing_dots_and_length(self):
+        self.check('*.wild.com', ['wild.com'])
+        self.check('example.com.', ['example.com'])
+        self.check('a' * 64 + '.com', [])
+        long_ok = '.'.join(['a' * 60] * 4) + '.com'  # 247 chars
+        self.check(long_ok, [long_ok])
+        self.check('.'.join(['a' * 60] * 4) + '.abcdefghij', [])  # 254 chars
+
+    def test_ipv6_and_tld_rules(self):
+        self.check('::1 localhost ip6-localhost', [])
+        self.check('fe80::1%lo0 host.example.com', ['host.example.com'])
+        self.check('example.c0m', ['example.c0m'])
+        self.check('example.123', [])
+        self.check('nodot', [])
+
+    def test_ignores_free_text_without_domains(self):
+        self.check('Title: My Blocklist', [])
+        self.check('0.0.0.0 0.0.0.0', [])
+
     def test_clean_up_line_compat(self):
         self.assertIsNone(main.clean_up_line('# x'))
         self.assertEqual(main.clean_up_line('0.0.0.0 a.com b.com'), 'a.com b.com')
@@ -110,6 +129,18 @@ def fake_response(status=200, text='{}', content_type='text/plain', headers=None
     r.headers.update(headers or {})
     r.url = 'https://example.test'
     return r
+
+
+class RetryDelayTest(unittest.TestCase):
+    def test_uses_numeric_retry_after(self):
+        self.assertEqual(main.retry_delay(fake_response(429, headers={'Retry-After': '12'}), 0), 12)
+
+    def test_falls_back_to_backoff(self):
+        self.assertEqual(main.retry_delay(None, 0), main.RETRY_BASE_DELAY)
+        self.assertEqual(main.retry_delay(None, 3), main.RETRY_BASE_DELAY * 8)
+        # An HTTP-date Retry-After is not parsed; backoff is used instead
+        date = fake_response(429, headers={'Retry-After': 'Wed, 21 Oct 2026 07:28:00 GMT'})
+        self.assertEqual(main.retry_delay(date, 1), main.RETRY_BASE_DELAY * 2)
 
 
 class DownloadTest(unittest.TestCase):
@@ -205,6 +236,41 @@ class MainTest(unittest.TestCase):
             blocked = read_words(os.path.join(tmp, 'merged_blocked_domains.txt'))
             self.assertEqual(allowed, ['www.example.com'])
             self.assertEqual(blocked, ['ads.net', 'bad.com'])
+
+    def _run_live(self, post_side_effect):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        write_text(os.path.join(tmp.name, '00allowdomains.txt'), 'ok.example.com\n')
+        write_text(os.path.join(tmp.name, '00blockdomains.txt'), 'bad.example.com\n')
+        with mock.patch.object(main, 'BASE_DIR', tmp.name), \
+                mock.patch.object(main, 'API_KEY', 'key123'), \
+                mock.patch.object(main, 'PROFILE_ID', 'prof1'), \
+                mock.patch.object(main.lib_logger, 'setup_logger'), \
+                mock.patch.object(main.requests, 'post', side_effect=post_side_effect) as post:
+            code = main.main([])
+        return code, post
+
+    def test_live_run_posts_to_both_lists(self):
+        code, post = self._run_live(lambda *a, **k: fake_response(200))
+        self.assertEqual(code, 0)
+        calls = sorted((c.args[0], c.kwargs['json']['id']) for c in post.call_args_list)
+        self.assertEqual(calls, [
+            ('https://api.nextdns.io/profiles/prof1/allowlist', 'ok.example.com'),
+            ('https://api.nextdns.io/profiles/prof1/denylist', 'bad.example.com'),
+        ])
+        for c in post.call_args_list:
+            self.assertEqual(c.kwargs['headers']['X-Api-Key'], 'key123')
+
+    def test_live_run_exits_1_when_a_domain_fails(self):
+        def post(url, **kwargs):
+            return fake_response(400 if 'denylist' in url else 200)
+        code, _ = self._run_live(post)
+        self.assertEqual(code, 1)
+
+    def test_parse_args(self):
+        args = main.parse_args(['--dry-run', '--debug'])
+        self.assertTrue(args.dry_run and args.debug)
+        self.assertFalse(main.parse_args([]).dry_run)
 
     def test_missing_credentials_fails(self):
         with mock.patch.object(main, 'API_KEY', ''), \
