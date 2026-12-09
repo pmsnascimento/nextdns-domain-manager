@@ -1,134 +1,134 @@
-# 🌐 nextDNS Domain Manager 🌐
+# NextDNS Manager
 
-## Introduction
-Welcome to the nextDNS Domain Manager! This tool simplifies the complexities of managing multiple allow and block domain lists for nextDNS. Designed to be both efficient and user-friendly, it automates key tasks so you can focus on what really matters. Here's what it does:
+Manage a [NextDNS](https://nextdns.io) profile as code, and find the ad and telemetry domains it still lets through.
 
-- Reads domains from source files, including those you explicitly want to allow or block.
-- Retrieves additional domains from external sources for a comprehensive list.
-- Compiles all these domains into a single, clean file, eliminating any irrelevant data.
-- Seamlessly submits this well-crafted list to your nextDNS profile's allowlist or denylist.
+| Command | What it does |
+|---|---|
+| `nextdns-manager sync` | Builds the allowlist and denylist from your own files and third-party lists, sends each with **one** request, and enables the native NextDNS blocklists you chose. |
+| `nextdns-manager discover` | Reads the profile's analytics and scores every allowed domain as a possible ad or telemetry domain. Reports by default; `--apply` adds the best ones to the denylist. |
+| `nextdns-manager privacy` | Shows which NextDNS protections against trackers and telemetry are off (native tracking protection per brand, disguised trackers…) and turns them on. |
+| `nextdns-manager blocklists` | Lists the native blocklists NextDNS offers, with the ids to use in `config/native-blocklists.txt`. |
 
-It's an all-in-one solution for those looking to streamline their nextDNS domain management. 🌐
+## Install
 
-## Installation
-
-Setting up the nextDNS Domain Manager is a breeze. Just follow these simple steps:
-
-### Prerequisites
-- Python 3.x
-- An API key from nextDNS
-- Your nextDNS Profile ID
-
-### Where to Find API Key and Profile ID
-- **API Key**: Can be retrieved from [your nextDNS account](https://my.nextdns.io/account).
-- **Profile ID**: Found on the Setup Page of the profile you wish to manage. Also visible in the URL tab of your browser, like `https://my.nextdns.io/{profile_id}/setup`.
-
-For more details on how the API works, refer to the [official NextDNS API documentation](https://docs.nextdns.io/).
-
-### Steps
-
-1. **Clone the Repository**
-   ```bash
-   git clone https://github.com/pmsnascimento/nextdns-domain-manager.git
-   ```
-   
-2. **Navigate to the Project Directory**
-   ```bash
-   cd nextdns-domain-manager
-   ```
-
-3. **Install Required Libraries**
-   ```bash
-   pip install -r requirements.txt
-   ```
-
-4. **Configure API Key and Profile ID**
-   Set them as environment variables. Do not write them into any file in this repository: it is public.
-   ```bash
-   export NEXTDNS_API_KEY="your-api-key"
-   export NEXTDNS_PROFILE_ID="your-profile-id"
-   ```
-
-5. **Check what would be sent, then run it**
-   ```bash
-   python main.py --dry-run   # builds merged_allowed_domains.txt / merged_blocked_domains.txt only
-   python main.py             # also sends them to NextDNS
-   ```
-   Add `--debug` to log every API request. The script exits with code 1 if any change was not applied.
-
-You're all set! Enjoy streamlined domain management with nextDNS.
-
-## Usage
-
-Using the nextDNS Domain Manager couldn't be easier. Here's how to make the most of it:
-
-### For Allowlists
-
-1. **Prepare Your Allowlist File**
-   - Create a text file (`00allowdomains.txt`) and list the domains you want to allow, one per line.
-
-2. **Prepare Your External Allowlist Sources**
-   - Create another text file (`01allowlists.txt`) and list the URLs of external domain lists you'd like to include, one per line.
-   - ⚠️ Allowlist entries override **all** NextDNS blocking, including the security features. The third-party allowlists in this file are commented out by default; review a list before enabling it.
-
-### Notes for all lists
-- Only lines starting with `https://` are used, so comment a URL out with `#` to disable it.
-- Use raw file URLs (`https://raw.githubusercontent.com/...`), not GitHub page URLs (`https://github.com/.../blob/...`). Page URLs return HTML and are skipped.
-- Domains are kept exactly as written (`www.example.com` stays `www.example.com`), lowercased and de-duplicated. Hosts, plain, adblock (`||domain^`), dnsmasq and unbound formats are understood; adblock exception rules (`@@`) and IP addresses are ignored.
-
-### NextDNS limits and how lists are sent
-- NextDNS allows at most **5,000 entries** in the allowlist and in the denylist, inactive entries included, and at most **60 changes per minute** per profile.
-- Each list is therefore sent with **one request** (`PUT`), not one request per domain. Nothing is sent when the profile already matches.
-- An entry also covers every subdomain, so `ads.example.com` is dropped when `example.com` is in the list.
-- Domains are used in priority order until the limit is reached: the `00*domains.txt` file first, then each list in the order of the `01*lists.txt` file. The log says how many were left out.
-- By default, entries already in the profile (including ones added by hand in the NextDNS app) are kept. Run with `--replace` to make the lists exactly match the sources, which also removes domains that are no longer in them.
-
-### Native NextDNS blocklists
-Large lists do not fit in the denylist. NextDNS hosts many of them as native blocklists with no size limit.
-1. Run `python main.py --list-native-blocklists` to see their ids.
-2. Add the ids to `02nativeblocklists.txt`, one per line. The script enables them; it never disables a blocklist.
-
-### For Blocklists
-
-1. **Prepare Your Blocklist File**
-   - Create a text file (`00blockdomains.txt`) and list the domains you want to block, one per line.
-
-2. **Prepare Your External Blocklist Sources**
-   - Create another text file (`01blocklists.txt`) and list the URLs of external domain lists you'd like to include, one per line.
-
-### Running the Script
-
-To process both allowlists and blocklists and enable the native blocklists, run:
+Requires Python 3.10 or newer.
 
 ```bash
-python main.py
+git clone https://github.com/pmsnascimento/nextdns-domain-manager.git
+cd nextdns-domain-manager
+pip install -e .
 ```
+
+Then set your credentials as environment variables. Never write them into a file in this repository: it is public.
+
+```bash
+export NEXTDNS_API_KEY="your-api-key"        # https://my.nextdns.io/account
+export NEXTDNS_PROFILE_ID="your-profile-id"  # the id in https://my.nextdns.io/<id>/setup
+```
+
+On Windows (PowerShell): `setx NEXTDNS_API_KEY "your-api-key"` and `setx NEXTDNS_PROFILE_ID "your-profile-id"`, then open a new terminal.
+
+Run every command from the repository folder, or pass `--config-dir` and `--output-dir`.
+
+## Configuration (`config/`)
+
+| File | Used by | Content |
+|---|---|---|
+| `allow-domains.txt` | sync, discover | Domains to allow, one per line. Highest priority. Never suggested by `discover`. |
+| `deny-domains.txt` | sync | Domains to block, one per line. Highest priority. |
+| `allow-sources.txt` | sync | URLs of third-party allowlists. ⚠️ An allowlist entry overrides **all** NextDNS blocking, including security; they are commented out by default. |
+| `deny-sources.txt` | sync, discover | URLs of third-party blocklists, in priority order. |
+| `native-blocklists.txt` | sync | Ids of native NextDNS blocklists to enable (see `nextdns-manager blocklists`). |
+| `reference-sources.txt` | discover | Extra lists used only to recognise ad/telemetry domains. Never sent to NextDNS, so size does not matter. |
+| `discover-ignore.txt` | discover | Domains `discover` must never suggest. |
+
+List files understand hosts, plain, adblock (`||domain^`), dnsmasq and unbound formats. Only lines starting with `https://` count in the `*-sources.txt` files, so `#` disables a URL. Use raw file URLs (`raw.githubusercontent.com`), not GitHub pages.
+
+Results, downloads, the discovery report and logs go to `output/` (ignored by git).
+
+## sync
+
+```bash
+nextdns-manager sync --dry-run   # builds output/allowlist.txt and output/denylist.txt only
+nextdns-manager sync             # also sends them
+nextdns-manager sync --replace   # makes each list exactly match the sources
+```
+
+NextDNS allows at most **5,000 entries** per allowlist/denylist (inactive ones included), a body of at most 1 MiB, and **60 writes per minute** per profile. So:
+
+- each list is sent with one `PUT`, and nothing is sent when the profile already matches;
+- a subdomain is dropped when its parent is in the list, since an entry also covers its subdomains;
+- domains are used in priority order (your `*-domains.txt` first, then each list in file order) until the limit, and the log says how many were left out;
+- entries already in the profile, including ones added by hand in the NextDNS app, are kept unless you use `--replace`.
+
+Large lists belong in **native NextDNS blocklists**, which have no size limit: run `nextdns-manager blocklists` and put the ids you want in `config/native-blocklists.txt`. Blocklists are only ever added, never removed.
+
+## discover
+
+```bash
+nextdns-manager discover                       # last 7 days, report only
+nextdns-manager discover --since -30d --device <id>
+nextdns-manager discover --apply --min-score 5 # add the best candidates to the denylist
+```
+
+It reads `analytics/domains` for the queries NextDNS **allowed** and for the roots that already have **blocked** subdomains, and scores each allowed domain:
+
+| Signal | Points |
+|---|---|
+| A strong word in its name (`ads`, `telemetry`, `metrics`, `tracking`, `analytics`, `pixel`, `beacon`…) | 3 each |
+| A weak word (`stats`, `log`, `events`, `crash`, `collect`, `insights`…) | 1 each |
+| (name points are capped at 6) | |
+| Other subdomains of the same root are already blocked | 2 |
+| The domain or a parent is in a reference list (`reference-sources.txt` + `deny-sources.txt`) | 4 |
+
+Domains scoring 3 or more are written to `output/discover-candidates.csv`, best first, with the reasons, and the top 50 are printed. Domains in the profile's allowlist, in `allow-domains.txt` or in `discover-ignore.txt` (and their subdomains) are never suggested.
+
+Review the report before using `--apply`: a name such as `events.example.com` can be telemetry or a real feature. `--apply` keeps the existing denylist entries and only adds candidates at or above `--min-score` (default 5, meaning at least two independent signals or a reference-list match).
+
+### About YouTube ads
+
+DNS cannot block YouTube ads: YouTube serves ads and videos from the same `googlevideo.com` servers, so blocking those servers blocks videos too ([NextDNS help](https://help.nextdns.io/t/g9hmvcq/why-cant-youtube-ads-be-blocked)). `discover` does not try to: none of its signals match those servers. Use an ad-blocking client instead (for example uBlock Origin in Firefox, or SmartTube on Android TV).
+
+## privacy
+
+```bash
+nextdns-manager privacy                                   # what is off
+nextdns-manager privacy --enable-native samsung windows   # native tracking protection
+nextdns-manager privacy --enable-setting disguisedTrackers rotatingAdDomains
+```
+
+Native tracking protection blocks the telemetry of specific brands and systems (smart TVs, phones, Windows…), maintained by NextDNS. Enable only the ones for devices you own, and check that they still work. Nothing is ever disabled.
+
+## Run it on a schedule
+
+Windows Task Scheduler: action `nextdns-manager`, arguments `sync`, "Start in" the repository folder. Linux/macOS cron:
+
+```cron
+0 4 * * * cd /path/to/nextdns-domain-manager && nextdns-manager sync
+```
+
+Every command exits with code 1 if anything was not applied.
+
+## Code layout
+
+```
+nextdns_manager/
+  cli.py        command line, one run_<command> function per command
+  config.py     Credentials (environment) and Paths (config/ and output/ files)
+  api.py        NextDnsClient: retries, pagination, collections, settings, analytics
+  domains.py    parsing list lines, parent/covering domains, compaction
+  sources.py    reading config files, downloading lists
+  sync.py       building entries within the NextDNS limits and sending them
+  discover.py   scoring allowed domains as ad/telemetry candidates
+  privacy.py    auditing and enabling native tracking protection and privacy settings
+  logs.py       console and file logging
+tests/          unittest suite, no network needed
+```
+
+The API reference is at [docs.nextdns.io](https://docs.nextdns.io/).
 
 ## Tests
 
 ```bash
-python -m unittest discover -s tests
+python -m unittest discover -s tests -t .
 ```
-
-## TODO 📋
-
-Exciting updates are on the way:
-
-1. **Implement Command-Line Options**
-   - `--allow [allowlists_source] [allowdomains_source]`: Process `allowlists` and `allowdomains` from the specified or default source files.
-   - `--allowlists [source_file]`: Process only the `allowlists` from the specified or default source files.
-   - `--allowdomains [source_file]`: Process only the `allowdomains` from the specified or default source files.
-   - `--removeallow "domain"`: Remove a specific domain from the allowlist.
-   - `--clearallow`: Remove all domains from the allowlist.
-   - `--block [blocklists_source] [blockdomains_source]`: Process `blocklists` and `blockdomains` from the specified or default source files.
-   - `--blocklists [source_file]`: Process only the `blocklists` from the specified or default source files.
-   - `--blockdomains [source_file]`: Process only the `blockdomains` from the specified or default source files.
-   - `--removeblock "domain"`: Remove a specific domain from the blocklist.
-   - `--clearblock`: Remove all domains from the blocklist.
-   - `--submit yes/no/true/false/1/0`: Enable or disable nextDNS submission.
-
-2. **User Interface**
-   - Develop a graphical user interface for an enhanced user experience.
-
-3. **Documentation**
-   - Comprehensive user manual and developer documentation.
