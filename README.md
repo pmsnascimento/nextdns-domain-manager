@@ -23,7 +23,7 @@ Setting up the nextDNS Domain Manager is a breeze. Just follow these simple step
 - **API Key**: Can be retrieved from [your nextDNS account](https://my.nextdns.io/account).
 - **Profile ID**: Found on the Setup Page of the profile you wish to manage. Also visible in the URL tab of your browser, like `https://my.nextdns.io/{profile_id}/setup`.
 
-For more details on how the API works, refer to the [official nextDNS API documentation](https://nextdns.io/api).
+For more details on how the API works, refer to the [official NextDNS API documentation](https://docs.nextdns.io/).
 
 ### Steps
 
@@ -49,12 +49,12 @@ For more details on how the API works, refer to the [official nextDNS API docume
    export NEXTDNS_PROFILE_ID="your-profile-id"
    ```
 
-5. **Check what would be submitted, then run it**
+5. **Check what would be sent, then run it**
    ```bash
    python main.py --dry-run   # builds merged_allowed_domains.txt / merged_blocked_domains.txt only
-   python main.py             # also submits them to NextDNS
+   python main.py             # also sends them to NextDNS
    ```
-   Add `--debug` to log every domain and API response. The script exits with code 1 if any domain failed.
+   Add `--debug` to log every API request. The script exits with code 1 if any change was not applied.
 
 You're all set! Enjoy streamlined domain management with nextDNS.
 
@@ -76,6 +76,18 @@ Using the nextDNS Domain Manager couldn't be easier. Here's how to make the most
 - Use raw file URLs (`https://raw.githubusercontent.com/...`), not GitHub page URLs (`https://github.com/.../blob/...`). Page URLs return HTML and are skipped.
 - Domains are kept exactly as written (`www.example.com` stays `www.example.com`), lowercased and de-duplicated. Hosts, plain, adblock (`||domain^`), dnsmasq and unbound formats are understood; adblock exception rules (`@@`) and IP addresses are ignored.
 
+### NextDNS limits and how lists are sent
+- NextDNS allows at most **5,000 entries** in the allowlist and in the denylist, inactive entries included, and at most **60 changes per minute** per profile.
+- Each list is therefore sent with **one request** (`PUT`), not one request per domain. Nothing is sent when the profile already matches.
+- An entry also covers every subdomain, so `ads.example.com` is dropped when `example.com` is in the list.
+- Domains are used in priority order until the limit is reached: the `00*domains.txt` file first, then each list in the order of the `01*lists.txt` file. The log says how many were left out.
+- By default, entries already in the profile (including ones added by hand in the NextDNS app) are kept. Run with `--replace` to make the lists exactly match the sources, which also removes domains that are no longer in them.
+
+### Native NextDNS blocklists
+Large lists do not fit in the denylist. NextDNS hosts many of them as native blocklists with no size limit.
+1. Run `python main.py --list-native-blocklists` to see their ids.
+2. Add the ids to `02nativeblocklists.txt`, one per line. The script enables them; it never disables a blocklist.
+
 ### For Blocklists
 
 1. **Prepare Your Blocklist File**
@@ -86,7 +98,7 @@ Using the nextDNS Domain Manager couldn't be easier. Here's how to make the most
 
 ### Running the Script
 
-To process both allowlists and blocklists, simply run:
+To process both allowlists and blocklists and enable the native blocklists, run:
 
 ```bash
 python main.py
@@ -115,14 +127,8 @@ Exciting updates are on the way:
    - `--clearblock`: Remove all domains from the blocklist.
    - `--submit yes/no/true/false/1/0`: Enable or disable nextDNS submission.
 
-2. **Performance Optimization**
-   - Skip domains that are already in the NextDNS profile instead of submitting every domain on every run.
-
-3. **Domain Removal Routine**
-   - Create a routine to remove domains that aren't in the app-generated lists anymore.
-
-4. **User Interface**
+2. **User Interface**
    - Develop a graphical user interface for an enhanced user experience.
 
-5. **Documentation**
+3. **Documentation**
    - Comprehensive user manual and developer documentation.
