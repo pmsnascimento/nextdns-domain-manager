@@ -1,0 +1,7 @@
+# Extra lists used only by "nextdns-manager discover" to recognise ad and telemetry domains.
+# They are never sent to NextDNS, so they can be as large as you like. The lists in
+# deny-sources.txt are used as references too.
+#
+# One https:// URL per line; use raw file URLs (raw.githubusercontent.com), not GitHub pages.
+# Good candidates are the domain-format files of the HaGeZi (github.com/hagezi/dns-blocklists)
+# and OISD projects: copy the "domains" download link from their pages.

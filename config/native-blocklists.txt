@@ -2,9 +2,9 @@
 #
 # NextDNS hosts and updates these lists itself, with no limit on their size, unlike the
 # allowlist/denylist, which hold at most 5,000 entries each. Prefer them to large lists in
-# 01blocklists.txt. To see every list NextDNS offers, with its id, run:
+# deny-sources.txt. To see every list NextDNS offers, with its id, run:
 #
-#     python main.py --list-native-blocklists
+#     nextdns-manager blocklists
 #
 # Blocklists are only ever added: one already enabled in the profile is never removed.
 # Remove the leading '# ' from an id to enable it.

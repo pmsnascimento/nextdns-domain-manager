@@ -1,0 +1,2 @@
+# Domains that "nextdns-manager discover" must never suggest, one per line. An entry also covers
+# its subdomains. Entries in the profile's allowlist and in allow-domains.txt are ignored already.
