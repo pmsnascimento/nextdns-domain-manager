@@ -1,12 +1,17 @@
-https://raw.githubusercontent.com/anudeepND/whitelist/master/domains/whitelist.txt
-https://raw.githubusercontent.com/anudeepND/whitelist/master/domains/optional-list.txt
+# Third-party allowlists. Every entry here overrides ALL NextDNS blocking, including
+# Threat Intelligence, Safe Browsing and NRD protection, and whoever maintains the list
+# decides what gets through. They are disabled by default: remove the leading '# ' from a
+# URL to enable it, after reviewing the list. Prefer adding specific domains to 00allowdomains.txt.
 
-https://github.com/tobst96/Whitelist-AdGuardHome-PiHole/blob/main/Amazon.txt
-https://github.com/tobst96/Whitelist-AdGuardHome-PiHole/blob/main/EasyList.txt
-https://github.com/tobst96/Whitelist-AdGuardHome-PiHole/blob/main/Facebook.txt
-https://github.com/tobst96/Whitelist-AdGuardHome-PiHole/blob/main/Games.txt
-https://github.com/tobst96/Whitelist-AdGuardHome-PiHole/blob/main/Microsoft.txt
-https://github.com/tobst96/Whitelist-AdGuardHome-PiHole/blob/main/Spotify.txt
-https://github.com/tobst96/Whitelist-AdGuardHome-PiHole/blob/main/google.txt
+# https://raw.githubusercontent.com/anudeepND/whitelist/master/domains/whitelist.txt
+# https://raw.githubusercontent.com/anudeepND/whitelist/master/domains/optional-list.txt
 
-https://github.com/kdpuvvadi/pihole-list/blob/main/whitelist.txt
+# https://raw.githubusercontent.com/tobst96/Whitelist-AdGuardHome-PiHole/main/Amazon.txt
+# https://raw.githubusercontent.com/tobst96/Whitelist-AdGuardHome-PiHole/main/EasyList.txt
+# https://raw.githubusercontent.com/tobst96/Whitelist-AdGuardHome-PiHole/main/Facebook.txt
+# https://raw.githubusercontent.com/tobst96/Whitelist-AdGuardHome-PiHole/main/Games.txt
+# https://raw.githubusercontent.com/tobst96/Whitelist-AdGuardHome-PiHole/main/Microsoft.txt
+# https://raw.githubusercontent.com/tobst96/Whitelist-AdGuardHome-PiHole/main/Spotify.txt
+# https://raw.githubusercontent.com/tobst96/Whitelist-AdGuardHome-PiHole/main/google.txt
+
+# https://raw.githubusercontent.com/kdpuvvadi/pihole-list/main/whitelist.txt

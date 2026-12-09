@@ -1,0 +1,7 @@
+__pycache__/
+*.log
+temp_allowlists/
+temp_blocklists/
+merged_allowed_domains.txt
+merged_blocked_domains.txt
+.env

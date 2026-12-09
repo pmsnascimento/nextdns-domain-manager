@@ -1,372 +1,555 @@
 # Import Section
-import concurrent.futures
-import urllib.parse
-import requests
+import argparse
 import hashlib
 import json
-import time
-import re
+import logging
 import os
-import lib_logger
+import re
+import shutil
+import sys
+import time
+
+import requests
+
 import lib_authentication
+import lib_logger
 
 # Global Variables
 
-#########################################################
-# VARIABLES FOR ALLOW LISTS
-# API_KEY: Your NextDNS API key for authentication
-API_KEY = lib_authentication.NEXTDNS_API_KEY
+# BASE_DIR: All input and output files live next to this script, whatever the current directory is
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 
-# PROFILE_ID: Your NextDNS Profile ID
+# API_KEY / PROFILE_ID: read from the NEXTDNS_API_KEY / NEXTDNS_PROFILE_ID environment variables
+API_KEY = lib_authentication.NEXTDNS_API_KEY
 PROFILE_ID = lib_authentication.NEXTDNS_PROFILE_ID
 
-# ENDPOINT_URL_ALLOWLIST: The API endpoint URL for submitting allowed domains to NextDNS
-ENDPOINT_URL_ALLOWLIST = 'https://api.nextdns.io/profiles/{}/allowlist'.format(PROFILE_ID)
+API_BASE_URL = 'https://api.nextdns.io/profiles/{}/{}'
 
-# SOURCE_FILE_ALLOWED_DOMAINS: The source file containing explicitly allowed domains
-SOURCE_FILE_ALLOWED_DOMAINS = '00allowdomains.txt'
+# One entry per list type: where the domains come from, where the result goes, and which API list it feeds
+LIST_CONFIGS = [
+    {
+        'name': 'allowlist',
+        'domains_file': '00allowdomains.txt',
+        'lists_file': '01allowlists.txt',
+        'output_file': 'merged_allowed_domains.txt',
+        'temp_dir': 'temp_allowlists',
+    },
+    {
+        'name': 'denylist',
+        'domains_file': '00blockdomains.txt',
+        'lists_file': '01blocklists.txt',
+        'output_file': 'merged_blocked_domains.txt',
+        'temp_dir': 'temp_blocklists',
+    },
+]
 
-# SOURCE_FILE_ALLOWED_LISTS: The source file containing URLs of allowed domain lists
-SOURCE_FILE_ALLOWED_LISTS = '01allowlists.txt'
+# NextDNS limits (https://docs.nextdns.io/api-reference/profiles/domain-lists):
+# at most 5,000 entries per allowlist/denylist, inactive ones included, and a JSON body of at most 1 MiB.
+# Writes are also limited to 60 per minute per profile, which is why each list is sent with one PUT.
+MAX_LIST_ENTRIES = 5000
+MAX_BODY_BYTES = 1024 * 1024
 
-# OUTPUT_FILE_ALLOWED: The output file for the merged list of allowed domains
-OUTPUT_FILE_ALLOWED = 'merged_allowed_domains.txt'
+# Native NextDNS blocklists to enable, and the catalog of the ids NextDNS offers
+NATIVE_BLOCKLISTS_FILE = '02nativeblocklists.txt'
+NATIVE_CATALOG_URL = 'https://api.nextdns.io/privacy/blocklists'
 
-# TEMP_DIR_ALLOWED_LISTS: The temporary directory to store downloaded allowed domain lists
-TEMP_DIR_ALLOWED_LISTS = 'temp_allowlists'
-
-#########################################################
-# VARIABLES FOR BLOCKLISTS
-
-# ENDPOINT_URL_DENYLIST: The API endpoint URL for submitting blocked domains to NextDNS
-ENDPOINT_URL_DENYLIST = 'https://api.nextdns.io/profiles/{}/denylist'.format(PROFILE_ID)
-
-# SOURCE_FILE_BLOCKED_DOMAINS: The source file containing explicitly blocked domains
-SOURCE_FILE_BLOCKED_DOMAINS = '00blockdomains.txt'
-
-# SOURCE_FILE_BLOCKED_LISTS: The source file containing URLs of blocked domain lists
-SOURCE_FILE_BLOCKED_LISTS = '01blocklists.txt'
-
-# OUTPUT_FILE_BLOCKED: The output file for the merged list of blocked domains
-OUTPUT_FILE_BLOCKED = 'merged_blocked_domains.txt'
-
-# TEMP_DIR_BLOCKED_LISTS: The temporary directory to store downloaded blocked domain lists
-TEMP_DIR_BLOCKED_LISTS = 'temp_blocklists'
-
-# BATCH_SIZE: The number of domains to process in each batch when submitting to NextDNS
-BATCH_SIZE = 1000
-
-# MAX_THREADS: The maximum number of threads to use for concurrent domain submission
-MAX_THREADS = 5
-
-# MAX_RETRIES: The maximum number of retries for submitting a domain to NextDNS
+# MAX_RETRIES: How many times a request is retried after a rate limit, server error or network error
 MAX_RETRIES = 5
 
-# domain_pattern: A compiled regular expression used for domain validation.
-# It captures valid domains and subdomains, allowing for various TLD lengths and optional 'www' prefixes.
-domain_pattern = re.compile(r'\b(?:www\.)?(([a-zA-Z0-9*]+(?:[-]*[a-zA-Z0-9*]+)*\.)+[a-zA-Z0-9]{2,63})\b')
+# RETRY_BASE_DELAY: Seconds to wait before the first retry; doubles on each further retry
+RETRY_BASE_DELAY = 2
 
-def main():
+# Timeouts in seconds, so a stalled server can never hang the run
+DOWNLOAD_TIMEOUT = 60
+SUBMIT_TIMEOUT = 30
+
+# domain_pattern: a whole token that is a valid hostname. Keeps every label (including "www"),
+# allows "_" in labels, and requires a TLD that is not all digits so IP addresses are rejected.
+domain_pattern = re.compile(
+    r'(?:[a-z0-9_](?:[a-z0-9_-]{0,61}[a-z0-9_])?\.)+'
+    r'(?:[a-z](?:[a-z0-9-]{0,61}[a-z0-9])?|xn--[a-z0-9-]{1,59})'
+)
+
+# Characters that separate a domain from the syntax around it in hosts, adblock, dnsmasq and unbound lists
+TOKEN_SPLIT = re.compile(r'[\s|^"\'/=,;$:@]+')
+
+# Inline comments: "#" at the start of a line or after whitespace
+INLINE_COMMENT = re.compile(r'(^|\s)#.*$')
+
+# Hostnames that appear in hosts files but are never real blocking targets
+IGNORED_DOMAINS = {
+    'localhost.localdomain', 'local', 'localhost', 'broadcasthost',
+    'ip6-localhost', 'ip6-loopback', 'ip6-localnet', 'ip6-mcastprefix',
+    'ip6-allnodes', 'ip6-allrouters', 'ip6-allhosts',
+}
+
+
+def path(name):
+    """Returns the absolute path of a file next to this script."""
+    return os.path.join(BASE_DIR, name)
+
+
+def extract_domains(line):
     """
-    The main function that orchestrates the entire flow of the program.
-    It performs the following tasks:
-    1. Sets up the logger for logging events and issues.
-    2. Extracts and downloads allow and block lists from source files.
-    3. Merges the downloaded lists into a single file.
-    4. Cleans up and filters out irrelevant data from the merged lists.
-    5. Submits the final list of domains to nextDNS.
-    """
-
-    # Step 1: Setup the logger
-    lib_logger.setup_logger()
-
-    # Step 2.1: Extract URLs of blocklists
-    allowlist_urls = extract_list_urls(SOURCE_FILE_ALLOWED_LISTS)
-
-    # Step 2.2: Download blocklists to a temporary directory
-    download_domainlists(allowlist_urls, TEMP_DIR_ALLOWED_LISTS)
-
-    # Step 2.3: Merge blocklist files into a single file
-    merge_domainslist_files(TEMP_DIR_ALLOWED_LISTS, OUTPUT_FILE_ALLOWED)
-
-    # Step 2.4: Clean up and replace the domains file
-    clean_and_replace_domains_file(TEMP_DIR_ALLOWED_LISTS, OUTPUT_FILE_ALLOWED)
-
-    # Step 2.5: Submit the compiled list of domains to NextDNS using multiple threads
-    submit_domains_concurrently(OUTPUT_FILE_ALLOWED, MAX_THREADS, ENDPOINT_URL_ALLOWLIST)
-
-    # Step 3.1: Extract URLs of blocklists
-    blocklist_urls = extract_list_urls(SOURCE_FILE_BLOCKED_LISTS)
-
-    # Step 3.2: Download blocklists to a temporary directory
-    download_domainlists(blocklist_urls, TEMP_DIR_BLOCKED_LISTS)
-
-    # Step 3.3: Merge blocklist files into a single file
-    merge_domainslist_files(TEMP_DIR_BLOCKED_LISTS, OUTPUT_FILE_BLOCKED)
-
-    # Step 3.4: Clean up and replace the domains file
-    clean_and_replace_domains_file(TEMP_DIR_BLOCKED_LISTS, OUTPUT_FILE_BLOCKED)
-
-    # Step 3.5: Submit the compiled list of domains to NextDNS using multiple threads
-    submit_domains_concurrently(OUTPUT_FILE_BLOCKED, MAX_THREADS, ENDPOINT_URL_DENYLIST)
-
-
-def extract_list_urls(SOURCE_FILE_LISTS):
-    """
-    Extracts URLs from the provided source file.
+    Extracts every domain from one line of a domain list.
 
     Parameters:
-    - SOURCE_FILE_LISTS (str): The path to the file containing the URLs.
+    - line (str): A line from a hosts file, plain domain list, adblock list, dnsmasq or unbound config.
 
     Returns:
-    - list: A list of URLs extracted from the source file.
+    - list: Domains found, lowercased, in the order they appear. Empty for blank lines, comments,
+      adblock exception rules (@@) and lines with no domain.
 
-    The function reads each line of the file, strips it, and checks if it starts with "https://".
-    If it does, the line (URL) is added to the list of URLs.
+    Domains are kept exactly as written: "www.example.com" stays "www.example.com",
+    because NextDNS applies an entry to all of its subdomains.
     """
 
-    lib_logger.log_info(f'Starting Extraction of List Urls [{SOURCE_FILE_LISTS}]')
+    line = line.strip()
+    if not line or line.startswith(('#', '//', '!', '[')):
+        return []
 
-    urls = []
-    with open(SOURCE_FILE_LISTS, 'r') as file:
-        for line in file:
-            stripped_line = line.strip()
-            # Only process lines that start with "https://"
-            if stripped_line.startswith("https://"):
-                urls.append(stripped_line)
-    return urls
+    # Adblock exception rules un-block a domain; turning them into entries would do the opposite
+    if line.startswith('@@'):
+        return []
+
+    line = INLINE_COMMENT.sub('', line).lower()
+
+    domains = []
+    for token in TOKEN_SPLIT.split(line):
+        token = token.strip('.')
+        if token.startswith('*.'):
+            token = token[2:]
+        if token in IGNORED_DOMAINS:
+            continue
+        if domain_pattern.fullmatch(token) and len(token) <= 253:
+            domains.append(token)
+    return domains
 
 
-def download_domainlists(LIST_URLS, TEMP_DIR):
+def read_lines(file_path):
+    """Reads a text file as lines, tolerating bad bytes. A missing file is treated as empty."""
+    if not os.path.exists(file_path):
+        lib_logger.log_warning(f'File not found, treating it as empty [{file_path}]')
+        return []
+    with open(file_path, 'r', encoding='utf-8', errors='replace') as file:
+        return file.read().splitlines()
+
+
+def extract_list_urls(source_file):
     """
-    Downloads domain lists from the provided URLs and saves them in a temporary directory.
+    Extracts the list URLs from a source file.
 
-    Parameters:
-    - LIST_URLS (list): A list of URLs to download the domain lists from.
-    - TEMP_DIR (str): The path to the temporary directory to save downloaded lists.
-
-    The function iterates over each URL, downloads the content, and saves it in a file in the temporary directory.
-    The filename is a hash of the URL to ensure uniqueness.
+    Only lines that start with "https://" are used, so a URL can be disabled by commenting it out.
     """
 
-    lib_logger.log_info(f'Started downloading Lists Files [{TEMP_DIR}]')
+    lib_logger.log_info(f'Reading list URLs [{source_file}]')
+    return [line.strip() for line in read_lines(source_file) if line.strip().startswith('https://')]
 
-    # Create the download directory if it doesn't exist
-    os.makedirs(TEMP_DIR, exist_ok=True)
 
-    # Download each blocklist and save it as a file
-    for url in LIST_URLS:
-        # Create a safe filename for the blocklist using a hash of the URL
+def load_domains_file(source_file):
+    """Returns the domains listed in a local file (00allowdomains.txt / 00blockdomains.txt)."""
+
+    domains = []
+    for line in read_lines(source_file):
+        domains.extend(extract_domains(line))
+    lib_logger.log_info(f'Loaded {len(domains)} domains from [{source_file}]')
+    return domains
+
+
+def download_domainlists(list_urls, temp_dir):
+    """
+    Downloads domain lists into a fresh temporary directory.
+
+    The directory is emptied first, so lists removed from the sources file, or that failed to
+    download this time, are never submitted from an old copy.
+
+    Returns:
+    - list: Paths of the files that downloaded successfully.
+    """
+
+    lib_logger.log_info(f'Downloading {len(list_urls)} lists [{temp_dir}]')
+
+    shutil.rmtree(temp_dir, ignore_errors=True)
+    os.makedirs(temp_dir, exist_ok=True)
+
+    downloaded = []
+    for url in list_urls:
         url_hash = hashlib.md5(url.encode('utf-8')).hexdigest()
-        filename = os.path.join(TEMP_DIR, f"{url_hash}.txt")
+        filename = os.path.join(temp_dir, f"{url_hash}.txt")
 
         try:
-            response = requests.get(url)
-            response.raise_for_status()  # Check if the request was successful
+            response = requests.get(url, timeout=DOWNLOAD_TIMEOUT)
+            response.raise_for_status()
 
-            # Save the content of the response as a file
+            content_type = response.headers.get('Content-Type', '')
+            if 'text/html' in content_type:
+                lib_logger.log_error(f'Skipped {url}: it returned a web page, not a domain list. '
+                                     f'For GitHub, use the raw.githubusercontent.com URL.')
+                continue
+
             with open(filename, 'wb') as file:
                 file.write(response.content)
-
+            downloaded.append(filename)
             lib_logger.log_info(f'Downloaded list from {url}')
         except requests.RequestException as e:
             lib_logger.log_error(f'Failed to download list from {url}: {e}')
 
-    lib_logger.log_info('Finished downloading lists')
+    lib_logger.log_info(f'Finished downloading lists ({len(downloaded)} of {len(list_urls)} succeeded)')
+    return downloaded
 
 
-def merge_domainslist_files(TEMP_DIR, OUTPUT_FILE_NAME):
+def write_domains_file(domains, output_file):
+    """Writes one domain per line, so the result can be inspected before or after submitting."""
+    with open(output_file, 'w', encoding='utf-8') as file:
+        for domain in domains:
+            file.write(domain + '\n')
+    lib_logger.log_info(f'Wrote {len(domains)} domains to [{output_file}]')
+
+
+def retry_delay(response, attempt):
+    """Seconds to wait before a retry: the server's Retry-After if given, otherwise exponential backoff."""
+    if response is not None:
+        retry_after = response.headers.get('Retry-After')
+        if retry_after and retry_after.isdigit():
+            return int(retry_after)
+    return RETRY_BASE_DELAY * (2 ** attempt)
+
+
+# ---------------------------------------------------------------------------
+# Building the list that will be sent
+# ---------------------------------------------------------------------------
+
+def parent_domains(domain):
+    """Yields every parent of a domain: "a.b.example.com" -> "b.example.com", "example.com", "com"."""
+    labels = domain.split('.')
+    for i in range(1, len(labels)):
+        yield '.'.join(labels[i:])
+
+
+def covering_domain(domain, kept):
+    """Returns the domain in `kept` that already covers `domain` (itself or a parent), or None."""
+    if domain in kept:
+        return domain
+    for parent in parent_domains(domain):
+        if parent in kept:
+            return parent
+    return None
+
+
+def compact_domains(domains):
     """
-    Merges multiple domain list files into a single output file.
+    Removes every domain whose parent is also in the list.
+
+    NextDNS applies an entry to the domain and all of its subdomains, so "ads.example.com"
+    adds nothing when "example.com" is present, and only spends one of the 5,000 entries.
 
     Parameters:
-    - TEMP_DIR (str): The path to the temporary directory containing the domain list files.
-    - OUTPUT_FILE_NAME (str): The name of the output file to save the merged content.
-
-    The function iterates through each file in the temporary directory and appends its content to the output file.
-    """
-
-    lib_logger.log_info(f'Started List Files [{OUTPUT_FILE_NAME}]')
-
-    # Create the output file
-    with open(OUTPUT_FILE_NAME, 'w', encoding='utf-8') as output_file:
-        for file_name in os.listdir(TEMP_DIR):
-            file_path = os.path.join(TEMP_DIR, file_name)
-            with open(file_path, 'r', encoding='utf-8') as input_file:
-                # Read the contents of the input file and write them to the output file
-                output_file.write(input_file.read())
-
-    lib_logger.log_info('Finished Merging List Files')
-
-
-def clean_up_line(line):
-    """
-    Cleans up a single line from a domain list file.
-
-    Parameters:
-    - line (str): The line to clean up.
+    - domains (iterable): Domains in priority order (most important first). Duplicates are allowed.
 
     Returns:
-    - str: A cleaned-up line containing only valid domains or subdomains, or None if the line should be skipped.
-
-    The function performs the following:
-    1. Strips leading and trailing whitespaces.
-    2. Checks for empty or comment lines and skips them.
-    3. Filters out invalid domains or subdomains.
+    - list: The remaining domains, ordered by the best priority of anything each one covers,
+      so a parent pulled in by a high-priority subdomain keeps that subdomain's place.
     """
 
-    # Remove leading and trailing whitespace, including newlines
-    line = line.strip()
-    lib_logger.log_info(f'Started Cleaning Up line [{line}]')
+    ordered = list(dict.fromkeys(domains))
+    all_domains = set(ordered)
+    kept = {d for d in all_domains if not any(p in all_domains for p in parent_domains(d))}
 
-    # Check if the line is empty after stripping whitespace
-    if not line:
-        lib_logger.log_info("Skipped - Empty Line")
-        return None
-
-    # Check if the line starts with # or //
-    if line.startswith('#') or line.startswith('//'):
-        lib_logger.log_info("Skipped - Comment or Remark Line")
-        return None
-
-    # Split the line into individual entries using spaces as the delimiter
-    entries = line.split()
-
-    # Initialize a list to store valid entries (domains or subdomains)
-    valid_entries = []
-
-    for entry in entries:
-        # Check if the entry matches the domain pattern
-        match = re.search(domain_pattern, entry)
-        if match:
-            # If it's a valid domain or subdomain, add it to the list
-            domain = match.group(1)  # Assuming the regex pattern has one capturing group
-            valid_entries.append(domain)
-
-    # Join the valid entries back into a line
-    cleaned_line = " ".join(valid_entries)
-
-    if cleaned_line:
-        lib_logger.log_info(f"Cleaned - Domain Found! [{cleaned_line}]")
-        return cleaned_line
-    else:
-        # If no valid entries are found, return None
-        lib_logger.log_info("Skipped - No domains there")
-        return None
+    rank = {}
+    for index, domain in enumerate(ordered):
+        cover = covering_domain(domain, kept)
+        rank.setdefault(cover, index)
+    return sorted(kept, key=rank.__getitem__)
 
 
-def clean_and_replace_domains_file(TEMP_DIR_PATH, OUTPUT_FILE_NAME):
+def body_size(entries):
+    """Size in bytes of the JSON body NextDNS receives for these entries."""
+    return len(json.dumps(entries, separators=(',', ':')).encode('utf-8'))
+
+
+def build_entries(domains, existing=None, limit=MAX_LIST_ENTRIES):
     """
-    Cleans up and replaces the merged domains file.
+    Builds the full list of entries to send with PUT, within the NextDNS limits.
 
     Parameters:
-    - TEMP_DIR_PATH (str): The path to the temporary directory.
-    - OUTPUT_FILE_NAME (str): The name of the output file to be cleaned and replaced.
+    - domains (list): New domains in priority order: own domains first, then each downloaded list.
+    - existing (list): Entries already in the profile to keep as they are ({'id', 'active'}),
+      or None to replace the list with `domains` only.
+    - limit (int): Maximum number of entries (NextDNS allows 5,000 per list, inactive ones included).
 
-    The function reads each line of the output file, cleans it using 'clean_up_line', and writes the cleaned lines to a temporary file.
-    Finally, it replaces the original file with the cleaned-up version.
+    Returns:
+    - tuple: (entries, number of domains left out because of the limits)
     """
 
-    lib_logger.log_info(f'Started Cleaning the merged_domains file [{OUTPUT_FILE_NAME}]')
+    entries = [{'id': e['id'], 'active': e.get('active', True)} for e in (existing or [])][:limit]
+    existing_ids = {e['id'] for e in entries}
+    covered_by_existing = {e['id'] for e in entries if e['active']}
 
-    input_file_path = OUTPUT_FILE_NAME  # Use the global OUTPUT_FILE_NAME variable as the input file
-    temp_output_file_path = os.path.join(TEMP_DIR_PATH,
-                                         'temp_' + OUTPUT_FILE_NAME)  # Construct the temp output file path
+    candidates = [d for d in compact_domains(domains)
+                  if d not in existing_ids and covering_domain(d, covered_by_existing) is None]
 
-    # Create an empty temp output file
-    with open(temp_output_file_path, 'w', encoding='utf-8') as temp_output_file:
-        pass  # This will create an empty temp output file
+    room = limit - len(entries)
+    entries.extend({'id': d, 'active': True} for d in candidates[:room])
+    dropped = max(0, len(candidates) - room)
 
-    # Open the input file for reading and the temp output file for appending
-    with open(input_file_path, 'r', encoding='utf-8') as input_file, \
-            open(temp_output_file_path, 'a', encoding='utf-8') as temp_output_file:
-        # Iterate through each line in the input file
-        for line in input_file:
-            # Clean up the line using the clean_up_line function
-            cleaned_line = clean_up_line(line)
+    # The size limit is 1 MiB of JSON; drop the lowest-priority new entries until it fits
+    size = body_size(entries)
+    while len(entries) > len(existing_ids) and size > MAX_BODY_BYTES:
+        size -= body_size(entries.pop()) + 1  # the entry and its comma
+        dropped += 1
 
-            # If the cleaned_line is not None (i.e., it's not empty or a comment), write it to the temp output file
-            if cleaned_line is not None:
-                temp_output_file.write(cleaned_line + '\n')
-
-    # Replace the original file with the temp file
-    os.replace(temp_output_file_path, input_file_path)
+    return entries, dropped
 
 
-def submit_domains_concurrently(OUTPUT_FILE_NAME, BATCH_SIZE, ENDPOINT_URL):
+# ---------------------------------------------------------------------------
+# NextDNS API
+# ---------------------------------------------------------------------------
+
+def api_errors(response):
+    """Returns the error codes in a NextDNS response body (NextDNS can answer 200 with errors)."""
+    try:
+        body = response.json()
+    except ValueError:
+        return []
+    if not isinstance(body, dict):
+        return []
+    return [e.get('code', 'unknown') if isinstance(e, dict) else str(e) for e in body.get('errors') or []]
+
+
+def api_request(session, method, url, payload=None):
     """
-    Submits domains to NextDNS concurrently in batches.
+    Sends one request to the NextDNS API.
 
-    Parameters:
-    - OUTPUT_FILE_NAME (str): The name of the file containing the domains to submit.
-    - BATCH_SIZE (int): The number of domains to submit in each batch.
-    - ENDPOINT_URL (str): The NextDNS API endpoint to submit the domains to.
+    Retries on rate limits (429), server errors (5xx), timeouts and connection errors.
 
-    The function reads the domains from the output file and submits them to NextDNS in batches.
-    It uses a ThreadPoolExecutor to perform the submissions concurrently.
+    Returns:
+    - requests.Response, or None if the request failed. Failures, including errors reported
+      in a 200 response, are logged with the codes from the NextDNS documentation.
     """
 
-    lib_logger.log_info(f'Started submitting domains to NextDNS [{OUTPUT_FILE_NAME}]')
+    for attempt in range(MAX_RETRIES + 1):
+        response = None
+        try:
+            lib_logger.log_debug(f'{method} {url}')
+            response = session.request(method, url, json=payload, timeout=SUBMIT_TIMEOUT)
 
-    # Read the compiled list of domains
-    with open(OUTPUT_FILE_NAME, 'r', encoding='utf-8') as file:
-        domains = file.read().splitlines()
+            if response.status_code == 429 or response.status_code >= 500:
+                reason = f'HTTP {response.status_code}'
+            elif response.status_code >= 400:
+                codes = ', '.join(api_errors(response)) or response.text[:200]
+                lib_logger.log_error(f'{method} {url} failed: HTTP {response.status_code} ({codes})')
+                return None
+            else:
+                codes = api_errors(response)
+                if codes:
+                    lib_logger.log_error(f'{method} {url} was not applied: {", ".join(codes)}')
+                    return None
+                return response
+        except (requests.ConnectionError, requests.Timeout) as e:
+            reason = type(e).__name__
+        except requests.RequestException as e:
+            lib_logger.log_error(f'{method} {url} failed: {e}')
+            return None
 
-    # Prepare the headers for the API request
-    headers = {
-        'X-Api-Key': API_KEY,
-        'Content-Type': 'application/json'
-    }
+        if attempt < MAX_RETRIES:
+            delay = retry_delay(response, attempt)
+            lib_logger.log_warning(f'{method} {url}: {reason}, retry {attempt + 1} of {MAX_RETRIES} in {delay}s')
+            time.sleep(delay)
 
-    def submit_domain(domain):
-        retry_count = 0
-        while retry_count < MAX_RETRIES:
-            try:
-                # Log the domain being submitted
-                lib_logger.log_debug(f"[{domain}] Submitting domain")
-
-                # Make the POST request to add the domain to the Denylist
-                data = {'id': domain, 'active': True}
-                response = requests.post(ENDPOINT_URL, json=data, headers=headers)
-                response.raise_for_status()  # Check if the request was successful
-
-                # Check if the response is not empty before trying to parse it as JSON
-                if response.text:
-                    lib_logger.log_info(f"[{domain}] Response: {response.text}")
-                    lib_logger.log_info(f"[{domain}] Domain submitted successfully")
-                else:
-                    lib_logger.log_warning(f"[{domain}] Empty response received")
-                break  # Break the loop on success
-            except requests.RequestException as e:
-                if isinstance(e, requests.exceptions.HTTPError) and e.response.status_code == 429:
-                    retry_count += 1
-                    lib_logger.log_warning(f"[{domain}] Retry #{retry_count} after encountering 429 error")
-                    time.sleep(5)  # Wait for a few seconds before retrying (adjust as needed)
-                else:
-                    lib_logger.log_error(f"[{domain}] Error Submitting: {e}")
-                    break  # Break the loop on other errors
-
-        if retry_count == MAX_RETRIES:
-            lib_logger.log_error(f"[{domain}] Max retries reached. Giving up.")
-
-    # Split domains into batches
-    for i in range(0, len(domains), BATCH_SIZE):
-        batch = domains[i:i + BATCH_SIZE]
-
-        # Create a ThreadPoolExecutor to submit domains concurrently in this batch
-        with concurrent.futures.ThreadPoolExecutor(max_workers=BATCH_SIZE) as executor:
-            # Log when the threads start for this batch
-            lib_logger.log_debug(f'Starting batch {i // BATCH_SIZE + 1} of {BATCH_SIZE} threads for domain submission')
-
-            # Submit domains in this batch concurrently
-            executor.map(submit_domain, batch)
-
-        # Wait for 1 second before the next batch
-        time.sleep(1)
-
-    lib_logger.log_info('Finished submitting domains to NextDNS')
+    lib_logger.log_error(f'{method} {url}: gave up after {MAX_RETRIES} retries')
+    return None
 
 
-# Press the green button in the gutter to run the script.
+def api_session():
+    """A requests session that sends the API key with every request."""
+    session = requests.Session()
+    session.headers.update({'X-Api-Key': API_KEY, 'Content-Type': 'application/json'})
+    return session
+
+
+def get_entries(session, url):
+    """Returns the entries of a profile collection (list, blocklists...), or None on failure."""
+    response = api_request(session, 'GET', url)
+    if response is None:
+        return None
+    return response.json().get('data', [])
+
+
+def same_entries(a, b):
+    """True if both lists hold the same ids with the same active state, in any order."""
+    def key(entries):
+        return {(e['id'], e.get('active', True)) for e in entries}
+    return key(a) == key(b)
+
+
+def sync_list(session, list_name, domains, replace=False):
+    """
+    Makes a NextDNS allowlist/denylist match the given domains with a single PUT request.
+
+    By default the entries already in the profile are kept (including ones added by hand in the
+    NextDNS app and inactive ones), and new domains fill the remaining room. With replace=True the
+    list becomes exactly `domains`, so domains no longer in any source are removed.
+
+    Returns:
+    - bool: True if the list is up to date.
+    """
+
+    url = API_BASE_URL.format(PROFILE_ID, list_name)
+
+    current = get_entries(session, url)
+    if current is None:
+        return False
+
+    entries, dropped = build_entries(domains, existing=None if replace else current)
+    if dropped:
+        lib_logger.log_warning(f'{dropped} domains were left out of the {list_name}: NextDNS allows '
+                               f'{MAX_LIST_ENTRIES} entries per list. Prefer the native NextDNS blocklists '
+                               f'(02nativeblocklists.txt) for large lists.')
+
+    if same_entries(current, entries):
+        lib_logger.log_info(f'The {list_name} is already up to date ({len(current)} entries), nothing sent')
+        return True
+
+    lib_logger.log_info(f'Replacing the {list_name}: {len(current)} -> {len(entries)} entries')
+    return api_request(session, 'PUT', url, entries) is not None
+
+
+def sync_native_blocklists(session, blocklist_ids):
+    """
+    Adds the given NextDNS blocklists (ids from the NextDNS catalog) to the profile.
+
+    Only adds: blocklists already enabled in the profile are never removed.
+
+    Returns:
+    - bool: True if every blocklist is enabled.
+    """
+
+    if not blocklist_ids:
+        return True
+
+    url = API_BASE_URL.format(PROFILE_ID, 'privacy/blocklists')
+    current = get_entries(session, url)
+    if current is None:
+        return False
+
+    enabled = {e['id'] for e in current}
+    ok = True
+    for blocklist_id in blocklist_ids:
+        if blocklist_id in enabled:
+            continue
+        lib_logger.log_info(f'Enabling NextDNS blocklist [{blocklist_id}]')
+        if api_request(session, 'POST', url, {'id': blocklist_id}) is None:
+            ok = False
+    return ok
+
+
+def print_native_catalog(session):
+    """Prints the blocklists NextDNS offers, so their ids can be copied into 02nativeblocklists.txt."""
+    catalog = get_entries(session, NATIVE_CATALOG_URL)
+    if catalog is None:
+        return False
+    for item in sorted(catalog, key=lambda b: b.get('id', '')):
+        entries = item.get('entries')
+        size = f'{entries} domains' if entries is not None else ''
+        print(f"{item.get('id', ''):40} {item.get('name', '')}  {size}".rstrip())
+    return True
+
+
+# ---------------------------------------------------------------------------
+# Running
+# ---------------------------------------------------------------------------
+
+def load_native_blocklist_ids(source_file):
+    """Reads NextDNS blocklist ids, one per line. "#" starts a comment."""
+    ids = []
+    for line in read_lines(source_file):
+        value = INLINE_COMMENT.sub('', line).strip().lower()
+        if value:
+            ids.append(value)
+    return ids
+
+
+def build_domains(config):
+    """
+    Collects the domains for one list type and writes them to its merged_*.txt file.
+
+    Returns:
+    - list: Domains in priority order: the local domains file first, then each list in file order.
+    """
+
+    lib_logger.log_info(f"===== {config['name']} =====")
+
+    domains = load_domains_file(path(config['domains_file']))
+    urls = extract_list_urls(path(config['lists_file']))
+    for file_path in download_domainlists(urls, path(config['temp_dir'])):
+        for line in read_lines(file_path):
+            domains.extend(extract_domains(line))
+
+    compacted = compact_domains(domains)
+    lib_logger.log_info(f'{len(set(domains))} unique domains, {len(compacted)} after removing '
+                        f'subdomains already covered by a parent domain')
+    write_domains_file(compacted, path(config['output_file']))
+
+    if len(compacted) > MAX_LIST_ENTRIES:
+        lib_logger.log_warning(f"{len(compacted) - MAX_LIST_ENTRIES} domains exceed the NextDNS limit of "
+                               f"{MAX_LIST_ENTRIES} entries for the {config['name']} and will be left out.")
+    return compacted
+
+
+def parse_args(argv=None):
+    parser = argparse.ArgumentParser(description='Build NextDNS allow/deny lists and send them to a profile.')
+    parser.add_argument('--dry-run', action='store_true',
+                        help='Build the merged files but do not call the NextDNS API.')
+    parser.add_argument('--replace', action='store_true',
+                        help='Make each list exactly match the sources, removing entries that are not in '
+                             'them (including ones added by hand in the NextDNS app). By default existing '
+                             'entries are kept.')
+    parser.add_argument('--list-native-blocklists', action='store_true',
+                        help='Print the blocklists NextDNS offers, with the ids to use in '
+                             f'{NATIVE_BLOCKLISTS_FILE}, and exit.')
+    parser.add_argument('--debug', action='store_true', help='Log every API request.')
+    return parser.parse_args(argv)
+
+
+def main(argv=None):
+    """
+    Builds the allowlist and denylist from the local domain files and the downloaded lists,
+    writes them to merged_*.txt, sends each one to NextDNS with a single request, and enables
+    the native NextDNS blocklists listed in 02nativeblocklists.txt.
+
+    Returns the process exit code: 0 if everything is up to date, 1 otherwise.
+    """
+
+    args = parse_args(argv)
+    lib_logger.setup_logger(logging.DEBUG if args.debug else logging.INFO, log_dir=BASE_DIR)
+
+    needs_api = args.list_native_blocklists or not args.dry_run
+    if needs_api and (not API_KEY or not PROFILE_ID):
+        lib_logger.log_error('Set the NEXTDNS_API_KEY and NEXTDNS_PROFILE_ID environment variables, '
+                             'or use --dry-run.')
+        return 1
+
+    if args.list_native_blocklists:
+        return 0 if print_native_catalog(api_session()) else 1
+
+    native_ids = load_native_blocklist_ids(path(NATIVE_BLOCKLISTS_FILE))
+    built = [(config['name'], build_domains(config)) for config in LIST_CONFIGS]
+
+    if args.dry_run:
+        lib_logger.log_info('Dry run: nothing was sent to NextDNS. Native blocklists that would be enabled: '
+                            f"{', '.join(native_ids) or 'none'}")
+        return 0
+
+    session = api_session()
+    ok = sync_native_blocklists(session, native_ids)
+    for list_name, domains in built:
+        ok = sync_list(session, list_name, domains, replace=args.replace) and ok
+
+    if not ok:
+        lib_logger.log_error('Some changes were not applied. See the log for details.')
+        return 1
+    return 0
+
+
 if __name__ == '__main__':
-    main()
+    sys.exit(main())

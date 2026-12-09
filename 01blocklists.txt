@@ -1,3 +1,8 @@
+# Lists of domains to block. NextDNS allows at most 5,000 entries in the denylist, so lists
+# are used in the order below until that limit is reached, after 00blockdomains.txt, and the rest
+# is left out (the log says how many). Many of these lists, or lists that include them, are
+# available as native NextDNS blocklists, which have no size limit: see 02nativeblocklists.txt.
+
 #Youtube Ads
 https://ewpratten.github.io/youtube_ad_blocklist/hosts.ipv4.txt
 https://ewpratten.github.io/youtube_ad_blocklist/domains.txt
@@ -63,4 +68,5 @@ https://zerodot1.gitlab.io/CoinBlockerLists/hosts_browser
 https://raw.githubusercontent.com/chadmayfield/my-pihole-blocklists/master/lists/pi_blocklist_porn_top1m.list
 https://v.firebog.net/hosts/Prigent-Adult.txt
 https://raw.githubusercontent.com/anudeepND/blacklist/master/facebook.txt
+
 
