@@ -29,12 +29,12 @@ For more details on how the API works, refer to the [official nextDNS API docume
 
 1. **Clone the Repository**
    ```bash
-   git clone https://github.com/sacra2kx/nextdns-domain-manager.git
+   git clone https://github.com/pmsnascimento/nextdns-domain-manager.git
    ```
    
 2. **Navigate to the Project Directory**
    ```bash
-   cd nextDNS-Domain-Manager
+   cd nextdns-domain-manager
    ```
 
 3. **Install Required Libraries**
@@ -43,13 +43,18 @@ For more details on how the API works, refer to the [official nextDNS API docume
    ```
 
 4. **Configure API Key and Profile ID**
-   - Replace `API_KEY` with your own nextDNS API key in the script file.
-   - Replace `PROFILE_ID` with your nextDNS Profile ID in the script file.
-
-5. **Run the Script**
+   Set them as environment variables. Do not write them into any file in this repository: it is public.
    ```bash
-   python main.py
+   export NEXTDNS_API_KEY="your-api-key"
+   export NEXTDNS_PROFILE_ID="your-profile-id"
    ```
+
+5. **Check what would be submitted, then run it**
+   ```bash
+   python main.py --dry-run   # builds merged_allowed_domains.txt / merged_blocked_domains.txt only
+   python main.py             # also submits them to NextDNS
+   ```
+   Add `--debug` to log every domain and API response. The script exits with code 1 if any domain failed.
 
 You're all set! Enjoy streamlined domain management with nextDNS.
 
@@ -64,6 +69,12 @@ Using the nextDNS Domain Manager couldn't be easier. Here's how to make the most
 
 2. **Prepare Your External Allowlist Sources**
    - Create another text file (`01allowlists.txt`) and list the URLs of external domain lists you'd like to include, one per line.
+   - ⚠️ Allowlist entries override **all** NextDNS blocking, including the security features. The third-party allowlists in this file are commented out by default; review a list before enabling it.
+
+### Notes for all lists
+- Only lines starting with `https://` are used, so comment a URL out with `#` to disable it.
+- Use raw file URLs (`https://raw.githubusercontent.com/...`), not GitHub page URLs (`https://github.com/.../blob/...`). Page URLs return HTML and are skipped.
+- Domains are kept exactly as written (`www.example.com` stays `www.example.com`), lowercased and de-duplicated. Hosts, plain, adblock (`||domain^`), dnsmasq and unbound formats are understood; adblock exception rules (`@@`) and IP addresses are ignored.
 
 ### For Blocklists
 
@@ -79,6 +90,12 @@ To process both allowlists and blocklists, simply run:
 
 ```bash
 python main.py
+```
+
+## Tests
+
+```bash
+python -m unittest discover -s tests
 ```
 
 ## TODO 📋
@@ -98,18 +115,14 @@ Exciting updates are on the way:
    - `--clearblock`: Remove all domains from the blocklist.
    - `--submit yes/no/true/false/1/0`: Enable or disable nextDNS submission.
 
-2. **Refine Logging**
-   - Introduce a mechanism to set the log level at runtime.
-   - Standardize logging format for easier troubleshooting.
+2. **Performance Optimization**
+   - Skip domains that are already in the NextDNS profile instead of submitting every domain on every run.
 
-3. **Performance Optimization**
-   - Utilize multi-threading even more efficiently to speed up domain submission.
-
-4. **Domain Removal Routine**
+3. **Domain Removal Routine**
    - Create a routine to remove domains that aren't in the app-generated lists anymore.
 
-5. **User Interface**
+4. **User Interface**
    - Develop a graphical user interface for an enhanced user experience.
 
-6. **Documentation**
+5. **Documentation**
    - Comprehensive user manual and developer documentation.

@@ -5,7 +5,6 @@ import logging
 import time
 
 
-
 class MilliSecondFormatter(logging.Formatter):
     def formatTime(self, record, datefmt=None):
         ct = self.converter(record.created)
@@ -16,6 +15,7 @@ class MilliSecondFormatter(logging.Formatter):
             t = time.strftime(self.default_time_format, ct)
             s = self.default_msec_format % (t, record.msecs)
         return s
+
 
 class ColoredFormatter(MilliSecondFormatter):
     COLORS = {
@@ -31,25 +31,38 @@ class ColoredFormatter(MilliSecondFormatter):
         log_level_color = self.COLORS.get(record.levelname, self.COLORS['RESET'])
         return f"{log_level_color}{log_message}{self.COLORS['RESET']}"
 
-def setup_logger():
-    current_time = time.strftime("%Y%m%d-%H%M%S")
-    log_filename = f"nextdns-blocklist-updater_{current_time}.log"
 
-    formatter = ColoredFormatter(fmt="%(asctime)s - [%(levelname)s]  : :  %(message)s", datefmt="%Y-%m-%d %H:%M:%S")
+LOG_FORMAT = "%(asctime)s - [%(levelname)s]  : :  %(message)s"
+DATE_FORMAT = "%Y-%m-%d %H:%M:%S"
+_handlers = []
 
-    # File handler
-    file_handler = logging.FileHandler(log_filename)
-    file_handler.setFormatter(formatter)
 
-    # Console handler
-    console_handler = logging.StreamHandler()
-    console_handler.setFormatter(formatter)
+def setup_logger(level=logging.INFO, log_dir='.'):
+    """
+    Sets up console (coloured) and file (plain text) logging.
+    Safe to call more than once: earlier handlers from this module are replaced, not duplicated.
+    """
+    import os
 
-    # Get the root logger and set its level to DEBUG
     logger = logging.getLogger()
-    logger.setLevel(logging.DEBUG)
-    logger.addHandler(file_handler)
-    logger.addHandler(console_handler)
+    for handler in _handlers:
+        logger.removeHandler(handler)
+        handler.close()
+    _handlers.clear()
+
+    current_time = time.strftime("%Y%m%d-%H%M%S")
+    log_filename = os.path.join(log_dir, f"nextdns-domain-manager_{current_time}.log")
+
+    file_handler = logging.FileHandler(log_filename, encoding='utf-8')
+    file_handler.setFormatter(MilliSecondFormatter(fmt=LOG_FORMAT, datefmt=DATE_FORMAT))
+
+    console_handler = logging.StreamHandler()
+    console_handler.setFormatter(ColoredFormatter(fmt=LOG_FORMAT, datefmt=DATE_FORMAT))
+
+    logger.setLevel(level)
+    for handler in (file_handler, console_handler):
+        logger.addHandler(handler)
+        _handlers.append(handler)
 
 
 def log_info(message):
