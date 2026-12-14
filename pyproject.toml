@@ -1,0 +1,20 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "nextdns-manager"
+dynamic = ["version"]
+description = "Manage a NextDNS profile as code and discover new ad and telemetry domains"
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = ["requests>=2.31"]
+
+[project.scripts]
+nextdns-manager = "nextdns_manager.cli:main"
+
+[tool.setuptools]
+packages = ["nextdns_manager"]
+
+[tool.setuptools.dynamic]
+version = { attr = "nextdns_manager.__version__" }
