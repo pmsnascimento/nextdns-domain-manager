@@ -5,3 +5,9 @@ temp_blocklists/
 merged_allowed_domains.txt
 merged_blocked_domains.txt
 .env
+
+# Local tool files that stay out of git.
+CLAUDE.md
+AGENTS.md
+.claude/
+.mcp.json
