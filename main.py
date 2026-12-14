@@ -131,7 +131,7 @@ def read_lines(file_path):
     if not os.path.exists(file_path):
         lib_logger.log_warning(f'File not found, treating it as empty [{file_path}]')
         return []
-    with open(file_path, 'r', encoding='utf-8', errors='replace') as file:
+    with open(file_path, encoding='utf-8', errors='replace') as file:
         return file.read().splitlines()
 
 
